@@ -1049,5 +1049,231 @@ class SolidTests(unittest.TestCase):
         self.assertEqual(170, INDICATOR.load_state()["snapshot"]["lights"]["1"]["bri"])
 
 
+class ScheduleTests(unittest.TestCase):
+    def setUp(self):
+        IndicatorTests.setUp(self)
+        self.configure(busy_mode="solid", schedule={"start": "08:00", "end": "17:00"})
+        self.clock = mock.patch.object(INDICATOR, "local_minutes", return_value=0)
+        self.minutes = self.clock.start()
+        self.at("12:00")
+
+    def tearDown(self):
+        self.clock.stop()
+        IndicatorTests.tearDown(self)
+
+    def configure(self, **values):
+        config = INDICATOR.load_config()
+        config.update(values)
+        INDICATOR.write_json_atomic(INDICATOR.config_path(), config)
+
+    def at(self, value):
+        self.minutes.return_value = INDICATOR.schedule_minutes(value)
+
+    def start(self, session="a", turn="1"):
+        INDICATOR.process_event("UserPromptSubmit", session, turn, self.client)
+
+    def stop(self, session="a", turn="1"):
+        INDICATOR.process_event("Stop", session, turn, self.client)
+
+    def group_actions(self):
+        return [action[2] for action in self.client.actions if action[0] == "group"]
+
+    def assert_room_restored(self):
+        self.assertTrue(self.client.light_states["1"]["on"])
+        for field in ("bri", "hue", "sat"):
+            self.assertEqual(self.original["1"][field], self.client.light_states["1"][field])
+        self.assertFalse(self.client.light_states["2"]["on"])
+        self.assertIsNone(INDICATOR.load_state()["snapshot"])
+        self.assertFalse(INDICATOR.load_state().get("breathing"))
+
+    def command(self, *times):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            INDICATOR.schedule_command(list(times))
+        return output.getvalue()
+
+    def test_window_includes_start_and_excludes_end(self):
+        config = INDICATOR.load_config()
+        for value, expected in (("07:59", False), ("08:00", True), ("16:59", True),
+                                ("17:00", False), ("00:00", False)):
+            self.at(value)
+            self.assertEqual(expected, INDICATOR.within_schedule(config), value)
+
+    def test_window_can_cross_midnight(self):
+        config = {"schedule": {"start": "22:00", "end": "06:00"}}
+        for value, expected in (("21:59", False), ("22:00", True), ("00:00", True),
+                                ("05:59", True), ("06:00", False)):
+            self.at(value)
+            self.assertEqual(expected, INDICATOR.within_schedule(config), value)
+
+    def test_missing_schedule_always_reacts(self):
+        for config in ({}, {"schedule": None}):
+            self.at("03:00")
+            self.assertTrue(INDICATOR.within_schedule(config))
+
+    def test_local_minutes_reads_the_local_clock(self):
+        self.clock.stop()
+        try:
+            local = INDICATOR.time.struct_time((2026, 12, 1, 16, 59, 30, 1, 335, 0))
+            with mock.patch.object(INDICATOR.time, "localtime", return_value=local):
+                self.assertEqual(16 * 60 + 59, INDICATOR.local_minutes())
+        finally:
+            self.clock.start()
+
+    def test_inside_window_behaves_normally(self):
+        self.start()
+        self.stop()
+        self.assertEqual([INDICATOR.DEFAULT_BUSY, INDICATOR.DEFAULT_COMPLETE],
+                         self.group_actions())
+        self.assert_room_restored()
+
+    def test_outside_window_tracks_turns_without_contacting_the_bridge(self):
+        self.at("18:00")
+        for mode in ("solid", "pulse", "breathe"):
+            self.configure(busy_mode=mode)
+            client = UnreachableHueClient()  # Raises on any request.
+            INDICATOR.process_event("UserPromptSubmit", mode, "1", client)
+            INDICATOR.advance_busy_pulse(client)
+            self.assertEqual([mode + ":1"], list(INDICATOR.load_state()["active"]))
+            INDICATOR.process_event("Stop", mode, "1", client)
+            self.assertEqual({}, INDICATOR.load_state()["active"])
+            self.assertIn(mode + ":1", INDICATOR.load_state()["completed"])
+
+    def test_window_end_restores_room_while_work_continues(self):
+        for mode in ("solid", "pulse", "breathe"):
+            with self.subTest(mode=mode):
+                self.configure(busy_mode=mode)
+                self.at("16:59")
+                self.start(mode)
+                self.assertNotEqual([], self.client.actions)
+                self.at("17:00")
+                INDICATOR.advance_busy_pulse(self.client)
+                self.assert_room_restored()
+                self.assertEqual([mode + ":1"], list(INDICATOR.load_state()["active"]))
+                self.client.actions.clear()
+                INDICATOR.advance_busy_pulse(self.client)
+                self.stop(mode)
+                self.assertEqual([], self.client.actions)
+
+    def test_breathing_interrupted_by_green_restores_undimmed_scene_at_window_end(self):
+        self.configure(busy_mode="breathe")
+        self.start()
+        with INDICATOR.StateLock():
+            state = INDICATOR.load_state()
+            INDICATOR.prepare_completion_snapshot(state, INDICATOR.load_config(), self.client)
+            INDICATOR.save_state(state)
+        self.client.group_action("7", INDICATOR.DEFAULT_COMPLETE)
+        self.at("17:00")
+        INDICATOR.advance_busy_pulse(self.client)
+        self.assert_room_restored()
+
+    def test_stop_after_window_restores_held_lighting_without_green(self):
+        self.start()
+        self.at("17:05")  # The worker did not run in between, as after sleep.
+        self.stop()
+        self.assertEqual([INDICATOR.DEFAULT_BUSY], self.group_actions())
+        self.assert_room_restored()
+
+    def test_window_start_turns_room_blue_for_running_work(self):
+        self.at("07:55")
+        self.start()
+        self.assertEqual([], self.client.actions)
+        self.at("08:00")
+        INDICATOR.advance_busy_pulse(self.client)
+        self.assertEqual([INDICATOR.DEFAULT_BUSY], self.group_actions())
+        self.stop()
+        self.assert_room_restored()
+
+    def test_window_ending_during_green_does_not_return_to_blue(self):
+        self.start("a")
+        self.start("b")
+        self.client.actions.clear()
+        action = self.client.group_action
+        def green(group, payload):
+            action(group, payload)
+            self.at("17:00")
+        with mock.patch.object(self.client, "group_action", side_effect=green):
+            self.stop("a")
+        self.assertEqual([INDICATOR.DEFAULT_COMPLETE], self.group_actions())
+        self.assert_room_restored()
+
+    def test_failed_restore_at_window_end_is_retried(self):
+        self.start()
+        self.at("17:00")
+        with mock.patch.object(self.client, "light_state",
+                               side_effect=INDICATOR.HueError("offline")):
+            with self.assertRaises(INDICATOR.HueError):
+                INDICATOR.advance_busy_pulse(self.client)
+        self.assertIsNotNone(INDICATOR.load_state()["snapshot"])
+        INDICATOR.advance_busy_pulse(self.client)
+        self.assert_room_restored()
+
+    def test_invalid_schedule_never_strands_the_room(self):
+        self.start()
+        self.configure(schedule={"start": "late", "end": "17:00"})
+        with self.assertRaises(INDICATOR.HueError):
+            self.stop()
+        self.assertEqual({}, INDICATOR.load_state()["active"])
+        INDICATOR.advance_busy_pulse(self.client)
+        self.assert_room_restored()
+
+    def test_invalid_schedules_are_rejected(self):
+        for schedule in ([], "08:00-17:00", {}, {"start": "08:00"},
+                         {"start": "08:00", "end": "24:00"}, {"start": "8", "end": "17"},
+                         {"start": "08:60", "end": "17:00"}, {"start": "08:00", "end": "8:00"}):
+            with self.subTest(schedule=schedule), self.assertRaises(INDICATOR.HueError):
+                INDICATOR.schedule_window({"schedule": schedule})
+
+    def test_command_sets_shows_and_clears_schedule(self):
+        self.assertIn("08:00 to 17:00", self.command())
+        before = INDICATOR.load_config()
+        self.assertIn("09:30 to 18:00", self.command("9:30", "18:00"))
+        before["schedule"] = {"start": "09:30", "end": "18:00"}
+        self.assertEqual(before, INDICATOR.load_config())
+        self.assertIn("any time", self.command("off"))
+        self.assertNotIn("schedule", INDICATOR.load_config())
+        self.command("off")
+
+    def test_command_rejects_bad_input_without_changing_config(self):
+        before = INDICATOR.load_config()
+        for times in (("8:00",), ("8:00", "25:00"), ("8:00", "8:00"), ("1:00", "2:00", "3:00")):
+            with self.subTest(times=times), self.assertRaises(INDICATOR.HueError):
+                self.command(*times)
+            self.assertEqual(before, INDICATOR.load_config())
+
+    def test_command_can_replace_an_invalid_schedule(self):
+        self.configure(schedule="broken")
+        self.command("08:00", "17:00")
+        self.assertEqual({"start": "08:00", "end": "17:00"}, INDICATOR.load_config()["schedule"])
+
+    def test_parser_accepts_schedule_forms(self):
+        parser = INDICATOR.build_parser()
+        for times in ([], ["8:00", "17:00"], ["off"]):
+            self.assertEqual(times, parser.parse_args(["schedule"] + times).times)
+
+    def test_status_reports_schedule(self):
+        def status():
+            output = io.StringIO()
+            with redirect_stdout(output):
+                INDICATOR.status_command()
+            return json.loads(output.getvalue())
+        self.at("18:00")
+        self.assertEqual("08:00-17:00", status()["schedule"])
+        self.assertFalse(status()["in_schedule"])
+        self.configure(schedule="broken")
+        self.assertIn("invalid", status()["schedule"])
+
+    def test_setup_keeps_the_schedule(self):
+        args = INDICATOR.build_parser().parse_args(
+            ["setup", "--bridge", "127.0.0.1", "--room", "Office"])
+        self.client.groups = lambda: {"7": {"name": "Office", "type": "Room", "lights": ["1"]}}
+        with mock.patch.object(INDICATOR, "pair", return_value=("00" * 32, "new-user")), \
+             mock.patch.object(INDICATOR, "client_from_config", return_value=self.client), \
+             redirect_stdout(io.StringIO()):
+            INDICATOR.setup_command(args)
+        self.assertEqual("new-user", INDICATOR.load_config()["username"])
+        self.assertEqual({"start": "08:00", "end": "17:00"}, INDICATOR.load_config()["schedule"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -94,6 +94,9 @@ moving to a different environment.
 | `claude-code-hue setup` | Discover, pair, and select a room or zone |
 | `claude-code-hue rooms` | List rooms and zones after pairing |
 | `claude-code-hue set-room NAME` | Change the selected room or zone |
+| `claude-code-hue schedule` | Show the hours in which the lights react |
+| `claude-code-hue schedule START END` | React only between these local times |
+| `claude-code-hue schedule off` | React at any time (the default) |
 | `claude-code-hue test` | Pulse green and restore the room |
 | `claude-code-hue status` | Show non-secret status and the log path |
 | `claude-code-hue reset` | Clear stale work and restore the saved state |
@@ -239,6 +242,30 @@ A periodic blue pulse is available with `"busy_mode": "pulse"`. In that mode,
 `busy_hold_seconds` defaults to 1 and `busy_interval_seconds` to 10; the
 interval is clamped to at least the hold duration plus one second. Blue's
 color/brightness comes from `busy`. Those fields are not used by breathing mode.
+
+### Schedule
+
+By default the lights react at any time. To limit them to certain hours:
+
+```shell
+claude-code-hue schedule 08:00 17:00
+```
+
+This stores `"schedule": {"start": "08:00", "end": "17:00"}` in `config.json`.
+Times are 24-hour local times and apply every day. The start is included and the
+end is not. A start later than the end crosses midnight, such as `22:00 06:00`.
+Changes take effect immediately, without reinstalling hooks.
+
+Outside these hours the room is never set to blue or green, but turns are still
+tracked. If work is running when the window ends, the room returns to its saved
+state; a turn that finishes later does not turn it green. If work is still
+running when the window starts, the room turns blue. `test` is a manual command
+and ignores the schedule. If the computer is asleep when the window ends, the
+room is restored after it wakes.
+
+Invalid times are rejected by the command. If `config.json` is edited to contain
+an invalid schedule, new light changes stop until it is corrected; `status` and
+the log show the problem.
 
 ### Using it alongside codex-hue
 
