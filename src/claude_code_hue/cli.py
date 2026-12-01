@@ -500,6 +500,49 @@ def breathing_timing(config):
     return ratio, period / 2
 
 
+def schedule_minutes(value):
+    match = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", str(value).strip())
+    if not match:
+        raise HueError("Schedule time {!r} must be HH:MM, from 00:00 to 23:59".format(value))
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def schedule_window(config):
+    """Return (start, end) in minutes after local midnight, or None for always."""
+    schedule = config.get("schedule")
+    if schedule is None:
+        return None
+    if not isinstance(schedule, dict):
+        raise HueError("schedule must contain start and end times")
+    start, end = (schedule_minutes(schedule.get(key)) for key in ("start", "end"))
+    if start == end:
+        raise HueError("Schedule start and end must differ; use 'schedule off' for all day")
+    return start, end
+
+
+def local_minutes():
+    now = time.localtime()
+    return now.tm_hour * 60 + now.tm_min
+
+
+def within_schedule(config):
+    window = schedule_window(config)
+    if window is None:
+        return True
+    start, end = window
+    now = local_minutes()
+    if start < end:
+        return start <= now < end
+    return now >= start or now < end  # The window crosses midnight.
+
+
+def describe_schedule(config):
+    window = schedule_window(config)
+    if window is None:
+        return None
+    return "{:02d}:{:02d}-{:02d}:{:02d}".format(*divmod(window[0], 60), *divmod(window[1], 60))
+
+
 def busy_resume_delay(config):
     return busy_timing(config)[1] if config.get("busy_mode") == "pulse" else 0.5
 
@@ -670,7 +713,23 @@ def advance_blue_state(state, config, client, allow_start=True):
     save_state(state)
 
 
+def release_lighting(state, config, client):
+    """Give the room back while turns keep being tracked outside the schedule."""
+    if state.get("snapshot"):
+        restore_saved_lighting(state, config, client)
+        if state.get("breathing"):
+            # The snapshot already held the undimmed breathing baselines.
+            state["breathing"] = None
+            save_state(state)
+    else:
+        restore_breathing(state, config, client)
+
+
 def advance_busy_state(state, config, client, allow_start=True):
+    # Without active turns every mode only restores, which is always allowed.
+    if state["active"] and not within_schedule(config):
+        release_lighting(state, config, client)
+        return
     mode = config.get("busy_mode", "solid")
     if mode == "solid":
         advance_solid_state(state, config, client, allow_start)
@@ -714,7 +773,8 @@ def advance_solid_state(state, config, client, allow_start=True):
 
 
 def finish_notification(state, config, client):
-    if config.get("busy_mode", "solid") == "solid" and state["active"]:
+    if (config.get("busy_mode", "solid") == "solid" and state["active"]
+            and within_schedule(config)):
         set_solid_busy(state, config, client)
         return
     restore_saved_lighting(state, config, client)
@@ -852,6 +912,10 @@ def process_event(event_name, session_id, turn_id, client=None,
             state["completed"][key] = time.time()
             save_state(state)
             log("Turn completed; {} active".format(len(state["active"])))
+            if not within_schedule(config):
+                # No green, but still hand back lighting held since the window.
+                advance_busy_state(state, config, client, allow_start=False)
+                return
             prepare_completion_snapshot(state, config, client)
             if not state["active"]:
                 state["breathing"] = None
@@ -1329,6 +1393,9 @@ def setup_command(args):
     groups = client.groups()
 
     group = select_group(groups, args.room) if args.room else choose_group(groups)
+    previous = read_json(config_path(), None)
+    if isinstance(previous, dict) and previous.get("schedule") is not None:
+        config["schedule"] = previous["schedule"]  # Pairing again keeps the hours.
     config["group_id"] = group["id"]
     config["group_name"] = group["name"]
     write_json_atomic(config_path(), config)
@@ -1365,6 +1432,30 @@ def set_room_command(selector):
     config["group_name"] = group["name"]
     write_json_atomic(config_path(), config)
     print("Configured Hue {}: {} (id {})".format(group["type"], group["name"], group["id"]))
+
+
+def schedule_command(times):
+    config = read_json(config_path(), None)
+    if not isinstance(config, dict) or not config.get("username"):
+        raise HueError("Run setup before changing the schedule")
+    if [value.casefold() for value in times] == ["off"]:
+        if config.pop("schedule", None) is not None:
+            write_json_atomic(config_path(), config)
+    elif len(times) == 2:
+        config["schedule"] = {"start": times[0], "end": times[1]}
+        start, end = describe_schedule(config).split("-")
+        config["schedule"] = {"start": start, "end": end}
+        write_json_atomic(config_path(), config)
+    elif times:
+        raise HueError("Use 'schedule START END' (for example 08:00 17:00) or 'schedule off'")
+    described = describe_schedule(config)
+    if described is None:
+        print("No schedule; the lights react at any time.")
+    else:
+        print("The lights react from {} (local time); currently {}.".format(
+            described.replace("-", " to "),
+            "inside the schedule" if within_schedule(config) else "outside the schedule",
+        ))
 
 
 def rooms_command():
@@ -1408,7 +1499,13 @@ def reset_command():
 def status_command():
     config = read_json(config_path(), {})
     state = load_state()
+    try:
+        schedule, in_schedule = describe_schedule(config), within_schedule(config)
+    except HueError as error:
+        schedule, in_schedule = "invalid: {}".format(error), None
     result = {
+        "schedule": schedule,
+        "in_schedule": in_schedule,
         "configured": bool(config.get("group_id")),
         "bridge_host": config.get("bridge_host"),
         "group_id": config.get("group_id"),
@@ -1588,8 +1685,8 @@ def uninstall_hooks_command():
 def build_parser():
     parser = argparse.ArgumentParser(prog=PROJECT_NAME, description=__doc__)
     public_commands = (
-        "{setup,discover,set-room,rooms,test,reset,recover,status,install-hooks,"
-        "uninstall-hooks}"
+        "{setup,discover,set-room,rooms,schedule,test,reset,recover,status,"
+        "install-hooks,uninstall-hooks}"
     )
     subparsers = parser.add_subparsers(
         dest="command", required=True, metavar=public_commands
@@ -1605,6 +1702,13 @@ def build_parser():
     set_room_parser = subparsers.add_parser("set-room", help="select a Hue room or zone")
     set_room_parser.add_argument("selector")
     subparsers.add_parser("rooms", help="list Hue rooms and zones")
+    schedule_parser = subparsers.add_parser(
+        "schedule", help="show, set, or turn off the hours in which the lights react"
+    )
+    schedule_parser.add_argument(
+        "times", nargs="*", metavar="TIME",
+        help="START END as local HH:MM times, or 'off'; omit to show the schedule",
+    )
     subparsers.add_parser("test", help="pulse the configured room and restore it")
     subparsers.add_parser("reset", help="clear active turns and restore saved lighting")
     subparsers.add_parser("recover", help="check local turn records without clearing running work")
@@ -1628,6 +1732,8 @@ def main():
             set_room_command(args.selector)
         elif args.command == "rooms":
             rooms_command()
+        elif args.command == "schedule":
+            schedule_command(args.times)
         elif args.command == "test":
             test_command()
         elif args.command == "reset":
